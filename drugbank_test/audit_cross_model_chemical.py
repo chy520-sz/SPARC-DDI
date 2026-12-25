@@ -6,6 +6,9 @@ import pickle
 import sys
 from pathlib import Path
 
+import _project
+from sparc_ddi.data import drug_ids
+
 import numpy as np
 import pandas as pd
 import torch
@@ -21,10 +24,6 @@ from train_ddi86 import GRAPH_BLOB, GRAPH_CACHE, audit_split, write_json
 
 ARCHIVES = Path(__file__).resolve().parents[1] / 'save' / 'ddi86'
 MATCHED_BUDGET_KEYS = ('epochs','patience','batch_size','evaluation_batch_size','lr','weight_decay')
-
-
-def drug_ids(rows):
-    return set(rows.ID1) | set(rows.ID2)
 
 
 def chemistry(drugs):

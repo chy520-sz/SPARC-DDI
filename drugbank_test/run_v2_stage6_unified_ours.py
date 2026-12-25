@@ -9,11 +9,12 @@ from itertools import combinations_with_replacement, product
 from pathlib import Path
 from types import SimpleNamespace
 
+import _project
+from sparc_ddi.retrieval import directed_votes, partner_index, top_weights
+
+from sparc_ddi.prior import role_probability
 import numpy as np
-import pandas as pd
 import torch
-from rdkit import DataStructs
-from scipy.special import softmax
 from sklearn.metrics import average_precision_score, f1_score, recall_score
 from threadpoolctl import threadpool_limits
 
@@ -21,8 +22,6 @@ import run_v2_race_b_v3 as b12
 import run_v2_stage5a_summary as stage5a
 import run_v2_stage5d_summary as stage5d
 from audit_cross_model_chemical import chemistry, drug_ids
-from audit_p83_label_transfer import partner_index
-from p10_neighbor_votes import top_weights
 from p8_mechanism_sources import bio2rdf
 from run_v2_existence_probes import data, read, row_groups, sha
 from run_v2_race_b import FAST_BUDGET, FAST_OUTPUT, SUMMARY_NAMES, locked_split, run_batches, say, slice_score
@@ -134,6 +133,7 @@ def train_inner(seed, inner, collate):
     names = ('models.py', 'layers.py', 'pair_batch.py', 'run_v2_race_b.py', 'run_v2_race_b_v3.py',
              'p8_mechanism_sources.py', 'train_inner_coldval_backbones.py')
     config = dict(seed=seed, arm='inner-b12', protocol='fast', **FAST_BUDGET, lock=lock,
+                  core_sha256=_project.core_hashes(),
                   source_sha256={name: sha(Path(__file__).with_name(name)) for name in names},
                   inner_training_sha256=hashlib.sha256(''.join(inspect.getsource(fn) for fn in (
                       locked_inner, restricted_assets, train_inner, inner_warm_metrics, observed_metrics)).encode()).hexdigest(),
@@ -191,44 +191,6 @@ def training_main(seed=None):
         rows, collate, split, _ = data()
         for current in (SEEDS if seed is None else (seed,)):
             train_inner(current, locked_inner(current, locked_split(rows, split, current)), collate)
-
-
-def directed_votes(train, query, fingerprints):
-    known = sorted(drug_ids(train))
-    h = query.ID1.isin(known).to_numpy()
-    t = query.ID2.isin(known).to_numpy()
-    if not np.all(h ^ t) or not train.index.intersection(query.index).empty:
-        raise ValueError('Same-partner retrieval requires disjoint single-cold queries')
-    frame = pd.DataFrame(dict(drug=np.where(h, query.ID2, query.ID1),
-                              partner=np.where(h, query.ID1, query.ID2),
-                              cold_role=np.where(h, 'tail', 'head')))
-    cold = sorted(frame.drug.unique())
-    bank = [fingerprints[d] for d in known]
-    similarity = np.asarray([DataStructs.BulkTanimotoSimilarity(fingerprints[d], bank) for d in cold])
-    rows = frame.drug.map({d: i for i, d in enumerate(cold)}).to_numpy()
-    index = partner_index(train, known)
-    result = np.zeros((len(query), CLASSES), dtype=np.float64)
-    maximum = np.zeros(len(query), dtype=np.float64)
-    for key, offsets in frame.groupby(['partner', 'cold_role'], sort=False).indices.items():
-        if key not in index:
-            continue
-        references, probabilities = index[key]
-        relevant = similarity[np.ix_(rows[offsets], references)]
-        maximum[offsets] = relevant.max(1)
-        result[offsets] = top_weights(relevant) @ probabilities
-    mask = maximum > 0
-    if np.any((maximum < 0) | (maximum > 1)):
-        raise ValueError('Invalid Tanimoto similarity')
-    np.testing.assert_allclose(result.sum(1), mask, atol=1e-12, rtol=0)
-    return result, mask, maximum
-
-
-def role_probability(base, counts, params):
-    update = stage5d.shift(counts, *params)
-    active = np.ptp(update, axis=1) > 0
-    calibrated = base.astype(np.float64, copy=True)
-    calibrated[active] = softmax(np.log(np.maximum(calibrated[active], np.finfo(float).tiny)) + update[active], axis=1)
-    return calibrated
 
 
 def adaptive_fuse(base, votes, active, maximum, weights):

@@ -2,6 +2,9 @@
 import argparse
 from pathlib import Path
 
+import _project
+from sparc_ddi.fusion import fuse
+
 import numpy as np
 import torch
 from sklearn.metrics import f1_score
@@ -20,12 +23,6 @@ from train_p84_confirmation import digest, load_cohorts, pair_keys
 FUSED = {'C': 'A_chemical', 'D': 'D_target', 'E': 'B_target', 'F': 'C_enzyme'}
 ARMS = ('A', 'B', *FUSED)
 REFERENCES = ('A', 'B', 'C', 'D', 'F')
-
-
-def fuse(base, votes, mask, weight):
-    result = base.astype(np.float64, copy=True)
-    result[mask] = (1-weight)*base[mask] + weight*votes[mask]
-    return result
 
 
 def fit_weights(hdn, votes, usable, labels, g3, grid):

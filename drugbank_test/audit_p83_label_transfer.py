@@ -3,6 +3,9 @@ import argparse
 import sys
 from pathlib import Path
 
+import _project
+from sparc_ddi.retrieval import partner_index, K
+
 import numpy as np
 import pandas as pd
 import torch
@@ -17,27 +20,10 @@ from p8_mechanism_sources import bio2rdf
 from train_ddi86 import SA_DDI, audit_split, write_json
 
 
-K = 5
 MECHANISM_METHODS = ('B_target', 'C_enzyme', 'E_joint')
 METHODS = ('A_chemical', *MECHANISM_METHODS, *(f'D_{m[2:]}' for m in MECHANISM_METHODS))
 STRONG_JACCARD = .50
 STRONG_SHARED = 2
-
-
-def partner_index(train, training):
-    """Use a drug once per direction, with its observed training event distribution."""
-    lookup = {drug: index for index, drug in enumerate(training)}
-    index = {}
-    for first, second, role in (('ID1', 'ID2', 'head'), ('ID2', 'ID1', 'tail')):
-        for partner, pairs in train.groupby(second, sort=False):
-            candidates = sorted(pairs[first].unique())
-            code = pd.Categorical(pairs[first], categories=candidates).codes.astype(np.int64)
-            events = pairs.Y.to_numpy()
-            counts = np.bincount(code*N_CLASSES+events, minlength=len(candidates)*N_CLASSES)
-            counts = counts.reshape(len(candidates), N_CLASSES)
-            index[partner, role] = (np.array([lookup[drug] for drug in candidates]),
-                                    counts / counts.sum(axis=1, keepdims=True))
-    return index
 
 
 def mechanism_matrix(cold, training, profiles):

@@ -795,7 +795,7 @@ def coverage_probe(train, test, frame, logits, seed):
 
 
 def decoder_sources():
-    hdn = Path(__file__).with_name('layers.py')
+    hdn = ROOT / 'sparc_ddi' / 'layers.py'
     sa = SA_DDI / 'model.py'
     candidates = [
         SA_DDI.parents[2] / 'ColdDDI-NeurIPS2026-main/ColdDDI-NeurIPS2026-main/coldddi/baselines/ssi_ddi/layers.py',

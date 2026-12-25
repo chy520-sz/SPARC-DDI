@@ -8,6 +8,9 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import _project
+from sparc_ddi.evaluation import reliability
+
 import numpy as np
 import pandas as pd
 import torch
@@ -115,20 +118,6 @@ def build_probs(seed, outer, ref, fps, prior, gate, reverse=False):
     sigmoid, w = stage7.sigmoid_fuse(param, vote, active, smax, gate)
     probabilities = dict(zip(MODELS,(base,mix(base),b,c,mix(b),mix(c),bc,mix(bc),sigmoid)))
     return probabilities, dict(vote=vote,active=active,smax=smax,gate_weight=w,counts=counts,param=param)
-
-
-def reliability(p,y,k):
-    confidence=p.max(1)
-    good=p.argmax(1)==y
-    bins=np.minimum((k*confidence).astype(int),k-1)
-    result=[]
-    for i in range(k):
-        mask=bins==i
-        result.append(dict(bin=i,lo=i/k,hi=(i+1)/k,rows=int(mask.sum()),
-                           confidence=float(confidence[mask].mean()) if mask.any() else None,
-                           accuracy=float(good[mask].mean()) if mask.any() else None))
-    error=sum(r['rows']*abs(r['confidence']-r['accuracy']) for r in result if r['rows'])/len(y)
-    return result,float(error)
 
 
 def full_metrics(p,y,reverse,counts):

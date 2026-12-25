@@ -9,6 +9,7 @@ from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
 
+import _project
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -143,6 +144,8 @@ def baseline_lock(splits, split_path, digest):
     np.testing.assert_allclose([metrics['test']['F1'], metrics['test']['AUPR']],
                                [0.6606318551926343, 0.703315968975656], rtol=0, atol=1e-12)
     original_sources = {name: sha(Path(__file__).with_name(name)) for name in config['implementation_sha256']}
+    if 'core_sha256' in config and config['core_sha256'] != _project.core_hashes():
+        raise ValueError('SPARC-DDI core differs from the baseline run')
     if original_sources != config['implementation_sha256']:
         raise ValueError('A baseline source has changed since the archived fast run')
     for name, frame in zip(('validation', 'test'), splits[1:]):

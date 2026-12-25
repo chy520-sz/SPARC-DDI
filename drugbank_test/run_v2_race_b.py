@@ -10,6 +10,8 @@ from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
 
+import _project
+from sparc_ddi.training import prefetch, require_finite
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -22,6 +24,7 @@ from torch_geometric.data import Data
 from torch_geometric.utils import scatter, softmax as segment_softmax
 
 from audit_cross_model_chemical import chemistry, drug_ids, group_test_drugs
+from sparc_ddi.config import MODEL_ARGS
 from models import molecular_readout, normalize_graph
 from run_v2_existence_probes import (
     CLASSES, SEEDS, class_groups, data, distribution_metrics, frozen_split, geometry,
@@ -33,9 +36,6 @@ OUTPUT = Path(__file__).resolve().parents[1] / 'save/ddi86/iteration_v2/race_b'
 FAST_OUTPUT = OUTPUT.with_name('race_b_fast')
 ARMS = ('b1', 'b2', 'b3', 'b4', 'b5')
 FAST_ARMS = ('baseline', 'b2', 'b3', 'b4', 'b5')
-MODEL_ARGS = dict(in_features=66, hidd_dim=128, kge_dim=128, rel_total=86,
-                  heads_out_feat_params=[64] * 6, blocks_params=[2] * 6,
-                  inter_self_loops=False, reuse_self_loops=True)
 BUDGET = dict(epochs=50, patience=10, batch_size=128, evaluation_batch_size=512,
               lr=.001, weight_decay=.0005, loss='ce', lr_gamma=.96)
 FAST_BUDGET = dict(BUDGET, epochs=30, patience=8, batch_size=256, lr=.0014, lr_gamma=.94)
@@ -391,11 +391,6 @@ def locked_split(rows, split_fn, seed):
     return splits, audit, path, rendered.encode('utf-8'), split_hash
 
 
-def require_finite(tensor, context):
-    if not torch.isfinite(tensor).all().item():
-        raise FloatingPointError(context)
-
-
 def score_payload(rows, y, logits, probabilities):
     np.testing.assert_array_equal(y, rows.Y.to_numpy())
     expected = (len(y), len(CLASSES))
@@ -507,20 +502,6 @@ class IndexedRows:
         # and RandomSampler. The dataset only changes from row tuples to row offsets.
         return DataLoader(range(len(self.rows)), batch_size=batch_size,
                           shuffle=generator is not None, generator=generator)
-
-
-def prefetch(data, loader, executor):
-    from collections import deque
-    from itertools import islice
-
-    offsets = iter(loader)
-    pending = deque(executor.submit(data.batch, idx) for idx in islice(offsets, 4))
-    while pending:
-        ready = pending.popleft()
-        index = next(offsets, None)
-        if index is not None:
-            pending.append(executor.submit(data.batch, index))
-        yield ready.result()
 
 
 def run_batches(model, data, loader, executor, optimizer=None, save_logits=False, fast=False):
@@ -856,6 +837,7 @@ def run(arm, seed, rows, collate, split_fn, compute, resume, protocol='full'):
                   **parameter_record(model), split_sha256=digest, archived_split=str(archive),
                   row_index_sha256=audit['row_index_sha256'], split_sizes=audit['split_sizes'],
                   graph_blob=GRAPH_BLOB, data_source_sha256=sha(SA_DDI / 'dataset.py'),
+                  core_sha256=_project.core_hashes(),
                   implementation_sha256={path.name: sha(path) for path in [
                       Path(__file__), *[Path(__file__).with_name(name) for name in
                                        ('models.py', 'layers.py', 'train_ddi86.py', 'pair_batch.py',

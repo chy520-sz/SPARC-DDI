@@ -1,6 +1,9 @@
 """Stage 9. Read-only paired analysis of frozen DrugBank predictions and networks."""
 import argparse, json, math, subprocess, pickle
 from pathlib import Path
+import _project
+from sparc_ddi.evaluation import shapley, GAME, MET
+
 import numpy as np
 import pandas as pd
 import torch
@@ -16,8 +19,6 @@ for folder in (TAB,FIG):
     folder.mkdir(exist_ok=True,parents=True)
 MODELS = ('SA-DDI','RISE-DDI','HDN-50',*a.MODELS)
 PAIRS = [('Sigmoid',k) for k in MODELS[:-1]]+[(k,'Baseline') for k in 'ABC']+[('BC',k) for k in 'ABC']
-GAME = ('Baseline','A','B','AB','C','AC','BC','Sigmoid')
-MET = ('AP','F1','Acc','ECE15')
 
 def save(name,obj):
     (OUT/(name+'.json')).write_text(json.dumps(obj,ensure_ascii=False,allow_nan=False,
@@ -102,22 +103,6 @@ def bootstrap(y,p,d,w):
     conf=p.max(1)
     ece=abs(w@agg(np.minimum((15*conf).astype(int),14),15,conf-good)).sum(1)/total
     return np.column_stack((ap,f,hit.sum(1)/total,ece))
-
-def shapley(seed,scores):
-    out=[]
-    for group in ('All','Tail','G3','Missing'):
-        for j,metric in enumerate(MET[:2]):
-            v=np.array([scores[k][group][j] for k in GAME])
-            ph={}
-            for i,key in zip((1,2,4),'ABC'):
-                ph[key]=sum((v[m+i]-v[m])*(1/6 if m.bit_count()==1 else 1/3)
-                            for m in range(8) if not m&i)
-            err=abs(sum(ph.values())-(v[7]-v[0]))
-            assert err<1e-12
-            for i,jj,key in [(1,2,'AB'),(1,4,'AC'),(2,4,'BC')]:
-                ph[key]=np.mean([v[m+i+jj]-v[m+i]-v[m+jj]+v[m] for m in (0,7-i-jj)])
-            out.append(dict(seed=seed,slice=group,metric=metric,**ph,gain=v[7]-v[0],error=err))
-    return out
 
 def stats_run():
     rows,col,split,_=a.data()
@@ -925,4 +910,3 @@ if __name__=='__main__':
     for key,fn in [('stats',stats_run),('intrinsic',intrinsic_run),('faith',faith_run),('report',assemble)]:
         if part in ('all',key):
             fn()
-

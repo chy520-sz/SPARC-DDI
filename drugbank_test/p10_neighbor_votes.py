@@ -1,4 +1,7 @@
 """Build directed neighbor votes and fit a relation mixture on cold-drug folds."""
+import _project
+from sparc_ddi.retrieval import top_weights
+
 import numpy as np
 import pandas as pd
 from rdkit import DataStructs
@@ -14,20 +17,6 @@ LEARNED = {'target_only': (0, 1), 'true_relations': (0, 1, 2, 3), 'random_relati
 FOLDS = 5
 L2 = .003
 EPSILON = .01
-
-
-def top_weights(scores):
-    """Vectorized P8.3 weights with shared mass for ties at the Kth neighbor."""
-    k = min(K, scores.shape[1])
-    boundary = np.partition(scores, scores.shape[1]-k, axis=1)[:, -k, None]
-    above = scores > boundary
-    tied = (scores == boundary) & (scores > 0)
-    top = np.minimum((scores > 0).sum(1), K)
-    tie_count = tied.sum(axis=1)
-    fraction = (top - above.sum(1)) / np.maximum(tie_count, 1)
-    weights = scores * (above + tied * fraction[:, None])
-    return np.divide(weights, weights.sum(axis=1, keepdims=True), out=np.zeros_like(weights),
-                     where=weights.sum(axis=1, keepdims=True) > 0)
 
 
 def degree_average(weights, labels, strata):

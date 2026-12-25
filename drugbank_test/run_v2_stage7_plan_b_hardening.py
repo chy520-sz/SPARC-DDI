@@ -8,9 +8,12 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import product
 from pathlib import Path
 
+import _project
+from sparc_ddi.fusion import sigmoid_fuse
+
 import numpy as np
 import torch
-from scipy.special import expit, softmax
+from scipy.special import softmax
 from sklearn.metrics import average_precision_score, f1_score, recall_score
 from threadpoolctl import threadpool_limits
 from torch import nn
@@ -119,6 +122,7 @@ def train_ablation(arm, outer, assets, collate, compute):
              parameters=sum(p.numel() for p in model.parameters()), training_implementation_sha256=TRAIN_CODE,
              target_transform_sha256=sha(archived/'target-transform.npz'),
              target_audit_sha256=sha(archived/'target-audit.json'), outer_cold_target_fit_overlap=0,
+             core_sha256=_project.core_hashes(),
              reused_training_sources={name:sha(Path(__file__).with_name(name)) for name in
                                       ('run_v2_race_b_v3.py','run_v2_race_b.py','layers.py','models.py')})
     split_file=out/'split.json'
@@ -177,14 +181,6 @@ def inner_objective(y):
         return dict(F1=f1,AUPR=ap,objective=(f1+ap)/2.)
 
     return measure
-
-
-def sigmoid_fuse(base,votes,active,smax,params):
-    lo,hi,center,slope=params
-    if not 0 <= lo <= hi <= 1 or slope <= 0:
-        raise ValueError('Sigmoid gate must be bounded and monotone')
-    weights=np.where(active, lo+(hi-lo)*expit(slope*(smax-center)),0.)
-    return stage5a.fuse(base,votes,active,weights[active,None]),weights
 
 
 def fit_sigmoid(seed,outer):

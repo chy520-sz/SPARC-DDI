@@ -7,28 +7,27 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import perf_counter
-from types import SimpleNamespace
 
+import _project
+from sparc_ddi.targets import target_matrix, fit_target_transform
+
+from sparc_ddi.encoder import AnchorHDN
+from sparc_ddi.config import SHALLOW, WIDTH, DROP, BIO_ALIGN, GATE_LIMIT
+from sparc_ddi.training import anchor_train_epoch
 import numpy as np
 import torch
 import torch.nn.functional as F
 import torch_geometric
-from scipy.sparse import csr_matrix
-from sklearn.decomposition import TruncatedSVD
 from threadpoolctl import threadpool_limits
-from torch import nn
-from torch_geometric.data import Data
-from torch_geometric.utils import scatter, softmax as segment_softmax
 
 import run_v2_race_b as race_b
 import run_v2_race_c as race_c
 from audit_cross_model_chemical import chemistry, drug_ids, group_test_drugs
-from models import molecular_readout, normalize_graph
 from p8_mechanism_sources import bio2rdf
 from run_v2_existence_probes import class_groups, data, row_groups, sha, read, write
 from run_v2_race_b import (
     BASELINE_PARAMS, FAST_BUDGET, FAST_OUTPUT, MODEL_ARGS, SUMMARY_NAMES, IndexedRows,
-    atomic_checkpoint, history_line, locked_split, make_optimizer, prefetch, require_finite,
+    atomic_checkpoint, history_line, locked_split, make_optimizer, require_finite,
     run_batches, say, set_seed, slice_score, validation_due, write_scores,
 )
 from train_ddi86 import HDN_DDI
@@ -39,11 +38,6 @@ B_ARMS = ('b11', 'b12')
 C_OUTPUT = race_c.OUTPUT
 ARCHIVE = FAST_OUTPUT.parents[1] / 'frozen-three-seeds'
 P8 = FAST_OUTPUT.parents[1] / 'p8-mechanism/fusion-confirmation/protocol.json'
-SHALLOW = 2
-WIDTH = 128
-DROP = .30
-BIO_ALIGN = .05
-GATE_LIMIT = .35
 PARTITIONS = ('train', 'validation', 'test')
 
 
@@ -53,32 +47,6 @@ def hash_array(array):
 
 def ids_hash(ids):
     return hashlib.sha256('\n'.join(sorted(ids)).encode()).hexdigest()
-
-
-def target_matrix(drugs, profiles, vocabulary):
-    offsets = {feature: index for index, feature in enumerate(vocabulary)}
-    rows, columns = [], []
-    for i, drug in enumerate(drugs):
-        known = sorted(profiles.get(drug, set()) & offsets.keys())
-        rows.extend([i] * len(known))
-        columns.extend(offsets[key] for key in known)
-    return csr_matrix((np.ones(len(rows), dtype=np.float32), (rows, columns)),
-                      shape=(len(drugs), len(vocabulary)), dtype=np.float32)
-
-
-def fit_target_transform(train_ids, train_profiles):
-    if set(train_profiles) - set(train_ids):
-        raise ValueError('Target fitting received a non-training drug')
-    vocabulary = sorted(set().union(*train_profiles.values()))
-    fit = target_matrix(train_ids, train_profiles, vocabulary)
-    df = np.asarray(fit.sum(0)).ravel().astype(np.int64)
-    if len(vocabulary) < WIDTH or (df == 0).any():
-        raise ValueError('Insufficient outer-train target support')
-    idf = (np.log((1 + len(train_ids)) / (1 + df)) + 1).astype(np.float32)
-    projection = TruncatedSVD(n_components=WIDTH, n_iter=7, random_state=42)
-    projection.fit(fit.multiply(idf).tocsr())
-    return dict(vocabulary=vocabulary, df=df, idf=idf, components=projection.components_.astype(np.float32),
-                explained_variance=float(projection.explained_variance_ratio_.sum()))
 
 
 class Assets:
@@ -175,114 +143,6 @@ class AnchorRows(IndexedRows):
         return h.pin_memory(), t.pin_memory(), cross.pin_memory(), torch.from_numpy(self.y[indices]).pin_memory()
 
 
-class AnchorHDN(HDN_DDI):
-    """Original message-passing blocks, with additive virtual readout adapters."""
-
-    def __init__(self, arm, assets):
-        super().__init__(**MODEL_ARGS)
-        self.arm = arm
-        self.register_buffer('morgan', assets.morgan, persistent=False)
-        self.chem = nn.Sequential(nn.Linear(2048, 64), nn.GELU(), nn.Dropout(DROP),
-                                  nn.Linear(64, WIDTH), nn.LayerNorm(WIDTH))
-        if arm == 'b11':
-            self.brics_scores = nn.ModuleList(nn.Linear(WIDTH, 1, bias=False) for _ in range(SHALLOW))
-            self.chem_gate = nn.Parameter(torch.zeros(SHALLOW))
-            self.brics_gate = nn.Parameter(torch.zeros(SHALLOW))
-        else:
-            self.register_buffer('target', assets.true_target, persistent=False)
-            self.register_buffer('target_available', assets.usable_target, persistent=False)
-            self.bio_predict = nn.Sequential(nn.Linear(2 * WIDTH, WIDTH), nn.GELU(), nn.Dropout(DROP),
-                                             nn.Linear(WIDTH, WIDTH), nn.LayerNorm(WIDTH))
-            self.confidence = nn.Linear(2 * WIDTH + 1, 1)
-            self.bio_gate = nn.Parameter(torch.zeros(6))
-
-    def read_fragments(self, graph, depth):
-        nodes = graph.brics_nodes
-        if nodes is None:
-            nodes = graph.y.eq(1).nonzero().flatten()
-        owners = graph.batch.index_select(0, nodes)
-        fragments = graph.x.index_select(0, nodes)
-        weights = segment_softmax(self.brics_scores[depth](fragments).squeeze(1),
-                                  owners, num_nodes=graph.graph_count)
-        out = scatter(fragments * weights[:, None], owners, dim=0, dim_size=graph.graph_count, reduce='sum')
-        return F.dropout(out, p=DROP, training=self.training)
-
-    def joined_messages(self, h, t, cross):
-        n, b = h.num_nodes, h.graph_count
-        graph = Data(x=torch.cat((h.x, t.x)), y=torch.cat((h.y, t.y)),
-                     batch=torch.cat((h.batch, t.batch + b)), graph_count=b*2,
-                     edge_index=torch.cat((h.edge_index, t.edge_index + n), dim=1),
-                     molecular_nodes=torch.cat((h.molecular_nodes, t.molecular_nodes + n)),
-                     self_loops_included=True)
-        if self.arm == 'b11':
-            graph.brics_nodes = torch.cat((h.brics_nodes, t.brics_nodes + n))
-        self._encode_input(graph)
-        virtual, fragments = [], []
-        for i, block in enumerate(self.blocks):
-            x = graph.x
-            local = block.intraAtt(graph)
-            ih, it = block.interAtt(SimpleNamespace(x=x[:n]), SimpleNamespace(x=x[n:]), cross)
-            joined = torch.cat((local, torch.cat((ih, it))), dim=1)
-            pooled = F.elu(normalize_graph(block.norm, graph, joined))
-            graph.x = block.pool(pooled, graph.edge_index)
-            virtual.append(molecular_readout(graph))
-            if self.arm == 'b11' and i < SHALLOW:
-                fragments.append(self.read_fragments(graph, i))
-        return virtual, fragments
-
-    def separate_messages(self, h, t, cross):
-        self._encode_input(h)
-        self._encode_input(t)
-        virtual, fragments = [], []
-        for i, block in enumerate(self.blocks):
-            h, t, hr, tr, *_ = block(h, t, cross)
-            virtual.append(torch.cat((hr, tr)))
-            if self.arm == 'b11' and i < SHALLOW:
-                fragments.append(torch.cat((self.read_fragments(h, i), self.read_fragments(t, i))))
-        return virtual, fragments
-
-    def readout(self, h, t, cross, *, joined):
-        ids = torch.cat((h.drug_index, t.drug_index))
-        chem = self.chem(self.morgan[ids])
-        virtual, fragments = (self.joined_messages(h, t, cross) if joined else self.separate_messages(h, t, cross))
-        raw = torch.stack(virtual, dim=1)
-        record = raw.new_zeros(3, dtype=torch.float32)
-        if self.arm == 'b11':
-            chem_residual = GATE_LIMIT * self.chem_gate.tanh()[None, :, None] * chem[:, None]
-            brics_residual = GATE_LIMIT * self.brics_gate.tanh()[None, :, None] * torch.stack(fragments, dim=1)
-            out = torch.cat((raw[:, :SHALLOW] + chem_residual + brics_residual, raw[:, SHALLOW:]), dim=1)
-        else:
-            actual = self.target_available[ids]
-            if self.training:
-                mask_by_drug = torch.rand(len(self.target_available), device=ids.device) < DROP
-                dropped = actual & mask_by_drug[ids]
-            else:
-                dropped = torch.zeros_like(actual)
-            visible = actual & ~dropped
-            features = torch.cat((raw, chem[:, None].expand_as(raw)), dim=-1)
-            predicted = self.bio_predict(features)
-            true = self.target[ids].detach()
-            signal = torch.where(visible[:, None, None], true[:, None], predicted)
-            confidence = self.confidence(torch.cat((raw, predicted, visible[:, None, None]
-                                                    .expand(len(ids), raw.shape[1], 1).to(raw.dtype)), dim=-1)).sigmoid()
-            out = raw + GATE_LIMIT * self.bio_gate.tanh()[None, :, None] * confidence * F.dropout(
-                signal, p=DROP, training=self.training)
-            if self.training:
-                cosine = F.cosine_similarity(predicted.float(), true[:, None].float(), dim=-1)
-                penalty = ((1-cosine).mean(1) * actual).sum() / actual.sum().clamp_min(1)
-                record = torch.stack((penalty, actual.float().sum(), dropped.float().sum()))
-        b = h.graph_count
-        return out[:b], out[b:], record
-
-    def encode(self, h, t, cross):
-        head, tail, _ = self.readout(h, t, cross, joined=self.training)
-        return head, tail, self.co_attention(head, tail)
-
-    def train_scores(self, h, t, cross):
-        head, tail, record = self.readout(h, t, cross, joined=True)
-        return self.KGE.score_all(head, tail, self.co_attention(head, tail)), record
-
-
 def model_for(arm, seed, assets=None):
     set_seed(seed)
     model = AnchorHDN(arm, assets) if arm in B_ARMS else HDN_DDI(**MODEL_ARGS)
@@ -357,30 +217,6 @@ def smoke_all(parts, assets, collate, digest):
         if not (folder / 'smoke.json').exists():
             write(folder / 'smoke.json', report)
         say('smoke ' + json.dumps(report, allow_nan=False))
-
-
-def anchor_train_epoch(model, train, loader, executor, optimizer):
-    model.train()
-    total = torch.zeros(4, device='cuda', dtype=torch.float64)
-    steps, rows = 0, 0
-    for h, t, cross, target in prefetch(train, loader, executor):
-        h, t, cross, y = (value.cuda(non_blocking=True) for value in (h, t, cross, target))
-        optimizer.zero_grad(set_to_none=True)
-        with torch.amp.autocast('cuda', dtype=torch.bfloat16):
-            scores, info = model.train_scores(h, t, cross)
-            ce = F.cross_entropy(scores.float(), y)
-            loss = ce + BIO_ALIGN * info[0]
-        loss.backward()
-        optimizer.step()
-        total.add_(torch.cat((torch.stack((ce, info[0])).detach()*len(y), info[1:].detach())))
-        steps += 1
-        rows += len(y)
-    require_finite(total, 'anchor epoch losses')
-    require_finite(torch.stack(torch._foreach_norm([p.detach() for p in model.parameters()])), 'anchor epoch model')
-    ce, alignment, candidates, masked = total.tolist()
-    return dict(train_loss=(ce + BIO_ALIGN*alignment)/rows, train_ce=ce/rows,
-                weighted_alignment=BIO_ALIGN*alignment/rows, train_batches=steps,
-                train_target_occurrences=int(candidates), modal_dropout_fraction=masked/candidates if candidates else None)
 
 
 def fit(arm, seed, model, train, warm, stats, out, compute, resume):
@@ -568,6 +404,7 @@ def run_arm(arm, seed, parts, assets, collate, compute, anchor, digest, split_by
                   scheduler='ExponentialLR', dtype='float32', train_autocast='bfloat16', tf32=False,
                   validation_epochs=[e for e in range(1, FAST_BUDGET['epochs'] + 1) if validation_due(e, True)],
                   checkpoint_rule='warm-val Macro-F1 and smaller CE; immediate patience stop',
+                  core_sha256=_project.core_hashes(),
                   implementation_sha256={name: sha(Path(__file__).with_name(name)) for name in (*names, Path(__file__).name)},
                   device=torch.cuda.get_device_name(), python=sys.executable, torch=str(torch.__version__),
                   pyg=torch_geometric.__version__)
